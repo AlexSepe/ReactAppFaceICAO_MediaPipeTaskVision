@@ -24,12 +24,14 @@ const R_IRIS_CENTER = 473;
 
 const initialReport = [
   { id: 'faceDetected', label: 'Face detectada', passed: null },
+  { id: 'oneFaceOnly', label: 'Apenas uma face detectada', passed: null },
   { id: 'lookingAtCamera', label: 'Olhando para câmera', passed: null }, 
   { id: 'neutralExpression', label: 'Expressão neutra', passed: null },
+  { id: 'liveness', label: 'Prova de Vida (Olhos abertos/Piscar)', passed: null } ,
   { id: 'alignment', label: 'Alinhamento (Roll/Yaw)', passed: null },
   { id: 'centered', label: 'Rosto centralizado', passed: null },
   { id: 'faceSize', label: 'Tamanho do rosto (60-75%)', passed: null },
-  { id: 'background', label: 'Fundo uniforme', passed: null },
+  { id: 'background', label: 'Fundo uniforme', passed: null },  
   { id: 'lighting', label: 'Iluminação ideal', passed: null }
 ];
 
@@ -39,7 +41,8 @@ function App() {
   const canvasRef = useRef(null);
   const faceLandmarkerRef = useRef(null); // Substituiu o faceMeshRef
   const requestRef = useRef(null); // Para o requestAnimationFrame do vídeo
-  const isLockedRef = useRef(false);
+  const isLockedRef = useRef(false);   
+  const livenessPassedRef = useRef(false);
   
   // States
   const [report, setReport] = useState(initialReport);
@@ -153,6 +156,30 @@ function App() {
     // tasks-vision usa "faceLandmarks" em vez de "multiFaceLandmarks"
     const landmarks = results.faceLandmarks[0];
     const video = webcamRef.current.video;
+    const oneFaceOnly = results.faceLandmarks.length === 1;
+    
+    // --- LÓGICA DE LIVENESS (PROVA DE VIDA) VIA BLENDSHAPES ---
+    let eyesCurrentlyOpen = false;
+    let eyeBlinkLeftScore = 0;
+    let eyeBlinkRightScore = 0;
+
+    if (oneFaceOnly && results.faceBlendshapes && results.faceBlendshapes.length > 0) {
+      const blendshapes = results.faceBlendshapes[0].categories;
+      
+      eyeBlinkLeftScore = blendshapes.find(b => b.categoryName === 'eyeBlinkLeft')?.score || 0;
+      eyeBlinkRightScore = blendshapes.find(b => b.categoryName === 'eyeBlinkRight')?.score || 0;
+
+      // Se os dois olhos registrarem um blink forte (> 0.45), marcamos que a pessoa está viva
+      if (eyeBlinkLeftScore > 0.45 && eyeBlinkRightScore > 0.45) {
+        livenessPassedRef.current = true;
+      }
+
+      // Verifica se no exato momento atual os olhos estão abertos (score baixo)
+      // Isso é fundamental para a foto ICAO não sair com olhos fechados.
+      if (eyeBlinkLeftScore < 0.2 && eyeBlinkRightScore < 0.2) {
+        eyesCurrentlyOpen = true;
+      }
+    }
     
     // --- CÁLCULOS GEOMÉTRICOS ICAO ---
     const roll = Math.abs(Math.atan2(landmarks[RIGHT_EYE].y - landmarks[LEFT_EYE].y, landmarks[RIGHT_EYE].x - landmarks[LEFT_EYE].x) * 180 / Math.PI);
@@ -169,18 +196,20 @@ function App() {
          lightingGood: false, backgroundGood: false, brightness: 0 
     };
 
-    const isLookingAtCamera = checkLookingAtCamera(landmarks);
+    const isLookingAtCamera = checkLookingAtCamera(landmarks);    
 
     // --- ATUALIZAÇÃO DO RELATÓRIO ---
     const resultsICAO = {
       faceDetected: true,
-      lookingAtCamera: isLookingAtCamera,
-      neutralExpression: mouthOpen < 0.025,
-      alignment: roll < 5 && yawRatio < 1.6,
-      centered: isCentered,
-      faceSize: faceHeight > 0.55 && faceHeight < 0.8,
+      oneFaceOnly: oneFaceOnly,
+      lookingAtCamera: oneFaceOnly && isLookingAtCamera,
+      neutralExpression: oneFaceOnly && mouthOpen < 0.025,
+      alignment: oneFaceOnly && (roll < 5 && yawRatio < 1.6),
+      centered: oneFaceOnly && isCentered,
+      faceSize: oneFaceOnly && (faceHeight > 0.55 && faceHeight < 0.8),
       background: pixelStats.backgroundGood,
-      lighting: pixelStats.lightingGood
+      lighting: pixelStats.lightingGood,
+      liveness: oneFaceOnly && livenessPassedRef.current && eyesCurrentlyOpen
     };
 
     const nextReport = initialReport.map(rule => ({
@@ -236,9 +265,9 @@ function App() {
             modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
             delegate: "GPU"
           },
-          outputFaceBlendshapes: false,
+          outputFaceBlendshapes: true,
           runningMode: "VIDEO", // Essencial para processamento em tempo real
-          numFaces: 1
+          numFaces: 2
         });
 
         if (isMounted) {
